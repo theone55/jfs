@@ -1,4 +1,6 @@
 # jfs — secrets for AI agents that never see them
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-theone55-jfs-b6cc8ee0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-theone55-jfs-b6cc8ee0)
+
 
 `jfs` is the command line and **MCP server** of [JFSecure](https://secure.jfolio.org/), an offline password and
 snippet manager. It lets Claude Code, Cursor or any MCP agent **use** a secret without ever **getting** it — and you
