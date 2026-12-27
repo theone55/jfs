@@ -3,7 +3,10 @@
 // opens vault files and never sees the vault password. Every value needs your OK in
 // the app (once, or for 15 min in this terminal).
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const HELP: &str = "jfs — JFSecure from the command line (the app must be running and unlocked)
@@ -148,6 +151,7 @@ const FORBIDDEN_VARS: &[&str] = &[
     // the review (2026-10-11): toolchains that run code, and where tools take configs / certificates from
     "GOFLAGS", "GOTOOLCHAIN", "GOPROXY", "GOROOT", "GOPATH", "GOBIN", "GOSUMDB", "GONOSUMDB", "GOINSECURE",
     "RUSTFLAGS", "RUSTDOCFLAGS", "CLASSPATH", "JAVA_HOME", "PHPRC", "PHP_INI_SCAN_DIR", "TCLLIBPATH", "GCONV_PATH",
+    "GRADLE_OPTS", "MAVEN_OPTS", "SBT_OPTS", "OPENSSL_CONF",
     "GLIBC_TUNABLES", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
     "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG",
 ];
@@ -246,6 +250,166 @@ fn shown_run(command: &[String], stdin: Option<&str>, masked: bool, renames: &[(
         shown.push_str("   (output NOT masked)");
     }
     shown
+}
+
+// What the text of a command doesn't say, for the app (cli.rs): the folder it runs in, whether it reads a pipe or a
+// file and (for an agent) the file that starts are shown in the window; the arguments one by one (two commands may read
+// the same once joined) and the environment only tell this request from any other — an agent's grant and one from the
+// phone cover the very same one alone.
+fn say_how_it_runs(req: &mut Value, command: &[String], start: &Start, stdin_piped: bool) {
+    req["cwd"] = json!(start.folder.to_string_lossy());
+    req["stdinPiped"] = json!(stdin_piped);
+    req["argv"] = json!(command);
+    req["program"] = json!(start.program.to_string_lossy());
+    req["envHash"] = json!(env_hash(std::env::vars_os()));
+}
+
+// The variables the command inherits from us that change how a program runs (`forbidden_var`), as one hash: NODE_OPTIONS
+// set since the last OK makes the same command another request. Values may be secret (a proxy's login), so only the
+// hash leaves.
+fn env_hash(vars: impl Iterator<Item = (OsString, OsString)>) -> String {
+    let mut vars: Vec<_> = vars
+        .filter(|(name, _)| forbidden_var(&name.to_string_lossy()))
+        // Windows: Path and PATH are one variable
+        .map(|(name, value)| (if cfg!(windows) { name.to_ascii_uppercase() } else { name }, value))
+        .collect();
+    vars.sort();
+    let mut hash = Sha256::new();
+    for part in vars.iter().flat_map(|(name, value)| [name, value]) {
+        let bytes = part.as_encoded_bytes();
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hex::encode(hash.finalize())
+}
+
+// where a printed value goes: the user's own screen, or a pipe / file somebody reads. Part of the request like the above
+fn say_where_it_prints(req: &mut Value) {
+    use std::io::IsTerminal;
+    let kind = |terminal: bool| if terminal { "terminal" } else { "other" };
+    req["stdout"] = json!(kind(std::io::stdout().is_terminal()));
+    req["stderr"] = json!(kind(std::io::stderr().is_terminal()));
+}
+
+// What a run starts, and where: found once, before the question, and used for both — the question names this file, so
+// nothing is looked up again after the OK (another one may be first on PATH by then).
+struct Start {
+    // The absolute working directory sent in the request.
+    folder: PathBuf,
+    // The absolute path that was picked before requesting approval.
+    program: OsString,
+}
+
+impl Start {
+    // `cwd`: the folder asked for, from our own; "" = our own
+    fn new(command: &[String], cwd: &str) -> Result<Start, String> {
+        let here = std::env::current_dir().map_err(|e| format!("can't get the working directory: {e}"))?;
+        let folder = absolute(&here, cwd)?;
+        let program = find_program(&command[0], &folder, std::env::var_os("PATH").as_deref())?;
+        Ok(Start { folder, program })
+    }
+
+    // the process to start; its folder is the caller's to set (jfs run's command inherits ours)
+    fn command(&self, command: &[String]) -> std::process::Command {
+        let mut c = std::process::Command::new(&self.program);
+        // it still sees the name it was called by
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut c, &command[0]);
+        c.args(&command[1..]);
+        c
+    }
+
+    fn spawn(&self, command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        #[cfg(windows)]
+        if as_started(PathBuf::from(&self.program)).as_os_str() != self.program.as_os_str() {
+            return Err(std::io::Error::other("a different .exe appeared after the program was selected"));
+        }
+        command.spawn()
+    }
+}
+
+// `path` from `folder`, without the "." (Windows: and "..") in it; an absolute one as it is
+fn absolute(folder: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Ok(path.into());
+    }
+    let joined = if path.as_os_str().is_empty() { folder.to_path_buf() } else { folder.join(path) };
+    if !joined.is_absolute() {
+        return Err(format!("can't resolve {} against {}", path.display(), folder.display()));
+    }
+    std::path::absolute(&joined).map_err(|e| format!("can't resolve {}: {e}", joined.display()))
+}
+
+// The file `name` starts in `folder`. A bare name: looked up on PATH like a shell does. A path is meant from `folder` —
+// Windows would take it from OUR folder, not from the child's.
+fn find_program(name: &str, folder: &Path, path: Option<&OsStr>) -> Result<OsString, String> {
+    let is_path = name.contains('/') || (cfg!(windows) && name.contains(['\\', ':']));
+    #[cfg(unix)]
+    let fallback = path.is_none().then(default_path);
+    #[cfg(unix)]
+    let path = path.or(fallback.as_deref());
+    let file = if is_path {
+        absolute(folder, name)?
+    } else {
+        path.and_then(|path| find_in(name, path, folder))
+            .ok_or_else(|| format!("can't run {name}: program not found"))?
+    };
+    Ok(as_started(file).into_os_string())
+}
+
+#[cfg(unix)]
+fn default_path() -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let len = unsafe { libc::confstr(libc::_CS_PATH, std::ptr::null_mut(), 0) };
+    let mut buffer = vec![0u8; len];
+    if len != 0 && unsafe { libc::confstr(libc::_CS_PATH, buffer.as_mut_ptr().cast(), len) } == len {
+        buffer.pop(); // The terminating NUL.
+        OsString::from_vec(buffer)
+    } else {
+        OsString::from("/bin:/usr/bin")
+    }
+}
+
+// Windows: asked for "x", std starts "x.exe" if there is one
+fn as_started(file: PathBuf) -> PathBuf {
+    if cfg!(windows) && !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        let mut exe = file.clone().into_os_string();
+        exe.push(".exe");
+        if Path::new(&exe).is_file() {
+            return exe.into();
+        }
+    }
+    file
+}
+
+// is our standard input — which `jfs run`'s command inherits — a pipe or a file (a socket too): something with content
+// nobody saw. Not a terminal, not the null device, not a closed one.
+#[cfg(windows)]
+fn stdin_is_piped() -> bool {
+    use std::io::IsTerminal;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
+    let stdin = std::io::stdin();
+    let handle = stdin.as_raw_handle();
+    // is_terminal knows Git Bash's terminal, a pipe to Windows; NUL is a character device like the console
+    !stdin.is_terminal() && !handle.is_null() && unsafe { GetFileType(handle as _) } != FILE_TYPE_CHAR
+}
+
+#[cfg(unix)]
+fn stdin_is_piped() -> bool {
+    use std::io::IsTerminal;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if std::io::stdin().is_terminal() {
+        return false;
+    }
+    // what descriptor 0 is, whatever it was opened from
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(0, &mut stat) } != 0 {
+        return false;
+    }
+    let null = std::fs::metadata("/dev/null").is_ok_and(|n| n.file_type().is_char_device() && n.rdev() == stat.st_rdev as u64);
+    !(null && (stat.st_mode & libc::S_IFMT) == libc::S_IFCHR)
 }
 
 // every value (and each longer line of a multi-line value) → [JFSecure: NAME]; longest
@@ -405,32 +569,37 @@ fn let_app_come_forward(pipe: &std::fs::File) {
     }
 }
 
-// The program to start: Windows looks it up the way a shell does — the PATH folders in order, in each
+// The program on PATH. Windows: the way a shell looks it up — the folders in order, in each
 // .com / .exe / .bat / .cmd. std's own search tries System32 BEFORE PATH, so `jfs run -- bash` in Git Bash
 // started WSL's System32\bash.exe instead of Git's bash, which is first on that PATH (user feedback
 // 2026-10-16). A .cmd / .bat (npm, yarn…) found so runs as that FILE — std then quotes the arguments for
 // cmd's parser (and refuses ones it can't quote safely), unlike `cmd /C <words>`, where an agent's "&" or
 // "%TOKEN%" would be cmd syntax. Relative PATH entries (".") are skipped: the current folder needs a path.
-// Not found / a path / unix → as given (std / execvp search PATH themselves).
-fn program(name: &str) -> std::ffi::OsString {
-    #[cfg(windows)]
-    if let Some(found) = std::env::var_os("PATH").and_then(|path| find_in(name, &path)) {
-        return found.into_os_string();
-    }
-    name.into()
-}
-
 #[cfg(windows)]
-fn find_in(program: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+fn find_in(program: &str, path: &OsStr, _folder: &Path) -> Option<PathBuf> {
     const EXTS: [&str; 4] = ["com", "exe", "bat", "cmd"];
     if program.is_empty() || program.contains(['\\', '/', ':']) {
         return None;
     }
     // node.exe / npm.cmd as named; python3.11 → python3.11.exe
-    let named = std::path::Path::new(program).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)));
+    let named = Path::new(program).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)));
     std::env::split_paths(path).filter(|dir| dir.is_absolute()).flat_map(|dir| {
         if named { vec![dir.join(program)] } else { EXTS.iter().map(|e| dir.join(format!("{program}.{e}"))).collect() }
     }).find(|p| p.is_file())
+}
+
+// Unix: as execvp does it — the first file on PATH this user may run; an empty or relative entry is meant from the
+// folder the command runs in
+#[cfg(unix)]
+fn find_in(program: &str, path: &OsStr, folder: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if program.is_empty() {
+        return None;
+    }
+    let runs = |p: &PathBuf| {
+        p.is_file() && std::ffi::CString::new(p.as_os_str().as_bytes()).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
+    };
+    std::env::split_paths(path).map(|dir| folder.join(dir).join(program)).find(runs)
 }
 
 // Windows: a job object holding a command and everything it starts — killed as one at a timeout ONLY
@@ -710,6 +879,7 @@ fn main() -> ExitCode {
         }
     };
     let mut req = json!({"v": PROTOCOL, "cmd": args.cmd, "path": args.path, "answers": args.answers, "command": args.command.join(" ")});
+    let mut start = None;
     match args.cmd.as_str() {
         "help" | "-h" | "--help" => {
             println!("{HELP}");
@@ -726,7 +896,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         "run" => {
+            let selected = match Start::new(&args.command, "") {
+                Ok(start) => start,
+                Err(e) => {
+                    eprintln!("jfs: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             req["command"] = json!(shown_run(&args.command, args.stdin.as_deref(), !args.no_mask, &renames));
+            say_how_it_runs(&mut req, &args.command, &selected, args.stdin.is_none() && stdin_is_piped());
+            start = Some(selected);
             // checked by the app with the rest, before the window (a typo after an OK was a wasted OK)
             if let Some(key) = &args.stdin {
                 req["stdin"] = json!(key);
@@ -804,6 +983,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    say_where_it_prints(&mut req);
     let answer = match request(&req) {
         Ok(a) => a,
         Err((code, e)) => {
@@ -922,7 +1102,7 @@ fn main() -> ExitCode {
                 }
             };
             rename_vars(&mut vars, &renames);
-            return run(&args.command, &vars, input.as_deref(), !args.no_mask);
+            return run(start.as_ref().unwrap(), &args.command, &vars, input.as_deref(), !args.no_mask);
         }
         _ => {
             let value = answer["value"].as_str().unwrap_or_default();
@@ -961,7 +1141,8 @@ fn git_credential(op: &str) -> ExitCode {
         eprintln!("jfs: only https logins — git asked for {}://{}", field("protocol"), field("host"));
         return ExitCode::SUCCESS;
     }
-    let req = json!({"v": PROTOCOL, "cmd": "git", "host": field("host"), "username": field("username"), "protocol": field("protocol")});
+    // `gitPath`: which repository (with credential.useHttpPath): a grant from the phone is for this one
+    let req = json!({"v": PROTOCOL, "cmd": "git", "host": field("host"), "username": field("username"), "protocol": field("protocol"), "gitPath": field("path")});
     match request(&req) {
         Ok(a) => {
             let user = a["username"].as_str().unwrap_or_default();
@@ -995,16 +1176,15 @@ fn credential_fields(input: &str) -> std::collections::HashMap<String, String> {
 }
 
 // the command with the service's keys added to its environment; its exit code is ours.
-// The program is looked up like a shell does (`program`).
 // Output that goes to a terminal is the user's own screen and passes untouched (prompts,
 // colors); to a pipe or a file — a script, an AI agent — it is masked line by line.
-fn run(command: &[String], vars: &[(String, String)], input: Option<&str>, mask: bool) -> ExitCode {
+fn run(start: &Start, command: &[String], vars: &[(String, String)], input: Option<&str>, mask: bool) -> ExitCode {
     use std::io::IsTerminal;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let mask_out = mask && !std::io::stdout().is_terminal();
     let mask_err = mask && !std::io::stderr().is_terminal();
-    let mut c = Command::new(program(&command[0]));
-    c.args(&command[1..]).envs(vars.iter().cloned());
+    let mut c = start.command(command);
+    c.envs(vars.iter().cloned());
     if input.is_some() {
         c.stdin(Stdio::piped());
     }
@@ -1014,7 +1194,7 @@ fn run(command: &[String], vars: &[(String, String)], input: Option<&str>, mask:
     if mask_err {
         c.stderr(Stdio::piped());
     }
-    let mut child = match c.spawn() {
+    let mut child = match start.spawn(&mut c) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("jfs: can't run {}: {e}", command[0]);
@@ -1105,7 +1285,7 @@ fn masked_copy(from: impl std::io::Read + Send + 'static, vars: Vec<(String, Str
 mod mcp {
     use super::*;
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -1132,7 +1312,7 @@ asks the user itself.";
             },
             {
                 "name": "run_with_secrets",
-                "description": "Run a command with the $key:value lines of a JFSecure secret as environment variables (named like the key in upper case: $db-password → DB_PASSWORD, $token → TOKEN; list_secrets shows them) — all of them, or only `keys`. Not needed for ssh / git with a JFSecure SSH key: run those directly. The user approves it in JFSecure, seeing the exact command. The command is NOT run by a shell (on Windows a .cmd / .bat such as npm runs as that file, its arguments quoted for cmd): to use a variable in an argument start a shell yourself, e.g. [\"bash\", \"-c\", \"curl -s -H \\\"Authorization: Bearer $TOKEN\\\" https://api.github.com/user\"] (Windows: [\"powershell\", \"-NoProfile\", \"-Command\", \"... $env:TOKEN ...\"]). stdout / stderr come back with every value replaced by [JFSecure: NAME] — best-effort masking of the exact values, not a guarantee; don't try to print, transform or exfiltrate values. A user's \"Allow 15 min\" covers re-running exactly this command (also if a script it runs has changed) — nothing else. Calls run one at a time; there is no cancelling one (timeout_seconds bounds it).",
+                "description": "Run a command with the $key:value lines of a JFSecure secret as environment variables (named like the key in upper case: $db-password → DB_PASSWORD, $token → TOKEN; list_secrets shows them) — all of them, or only `keys`. Not needed for ssh / git with a JFSecure SSH key: run those directly. The user approves it in JFSecure, seeing the exact command. The command is NOT run by a shell (on Windows a .cmd / .bat such as npm runs as that file, its arguments quoted for cmd): to use a variable in an argument start a shell yourself, e.g. [\"bash\", \"-c\", \"curl -s -H \\\"Authorization: Bearer $TOKEN\\\" https://api.github.com/user\"] (Windows: [\"powershell\", \"-NoProfile\", \"-Command\", \"... $env:TOKEN ...\"]). stdout / stderr come back with every value replaced by [JFSecure: NAME] — best-effort masking of the exact values, not a guarantee; don't try to print, transform or exfiltrate values. A user's \"Allow 15 min\" covers re-running exactly this command in the same folder (also if a script it runs has changed) — nothing else. Calls run one at a time; there is no cancelling one (timeout_seconds bounds it).",
                 "inputSchema": {"type": "object", "required": ["secret", "command"], "properties": {
                     "secret": {"type": "string", "description": "the secret's name, with its folder if the name is used twice (\"work/github\")"},
                     "command": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "the program and its arguments"},
@@ -1181,7 +1361,7 @@ asks the user itself.";
     // run_with_secrets' request to the app: the secret, its keys, the command as shown — and the stdin key,
     // checked with the rest before the window (the review #18: also without `keys`)
     // `keys` may rename like the CLI's --keys: "client_secret=MICROSOFT_CLIENT_SECRET"
-    pub fn run_request(a: &Value, command: &[String]) -> Result<Value, String> {
+    pub fn run_request(a: &Value, command: &[String], start: &Start) -> Result<Value, String> {
         let mut req = base("run", a["secret"].as_str().unwrap_or_default(), &a["answers"]);
         let stdin_key = a["stdin"].as_str().filter(|k| !k.trim().is_empty());
         let (keys, renames) = keys_of(&a["keys"])?;
@@ -1190,6 +1370,8 @@ asks the user itself.";
             req["stdin"] = json!(k);
         }
         req["command"] = json!(shown_run(command, stdin_key, true, &renames));
+        // run_captured gives the command no input but the key's value
+        say_how_it_runs(&mut req, command, start, false);
         Ok(req)
     }
 
@@ -1211,7 +1393,11 @@ asks the user itself.";
                     return text("secret and command are required", true);
                 }
                 let stdin_key = a["stdin"].as_str().filter(|k| !k.trim().is_empty());
-                let (req, (keys, renames)) = match (run_request(a, &command), keys_of(&a["keys"])) {
+                let start = match Start::new(&command, a["cwd"].as_str().unwrap_or_default()) {
+                    Ok(start) => start,
+                    Err(e) => return text(e, true),
+                };
+                let (req, (keys, renames)) = match (run_request(a, &command, &start), keys_of(&a["keys"])) {
                     (Ok(req), Ok(k)) => (req, k),
                     (Err(e), _) | (_, Err(e)) => return text(e, true),
                 };
@@ -1234,8 +1420,7 @@ asks the user itself.";
                 rename_vars(&mut vars, &renames);
                 let input = input.as_deref();
                 let timeout = a["timeout_seconds"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
-                let cwd = a["cwd"].as_str();
-                match run_captured(&command, &vars, input, cwd, Duration::from_secs(timeout)) {
+                match run_captured(&start, &command, &vars, input, Duration::from_secs(timeout)) {
                     Ok(r) => {
                         let head = match (r.code, r.timed_out) {
                             (_, true) => format!("stopped after {timeout} s"),
@@ -1346,20 +1531,18 @@ asks the user itself.";
         pub stderr: String,
     }
 
-    // the command with the variables, its output captured (capped), stopped at the timeout.
-    // The program is looked up like `jfs run` does (`program`); on Windows no console window pops up.
-    pub fn run_captured(command: &[String], vars: &[(String, String)], input: Option<&str>, cwd: Option<&str>, timeout: Duration) -> Result<Ran, String> {
-        let mut c = Command::new(program(&command[0]));
-        c.args(&command[1..]).envs(vars.iter().cloned()).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(d) = cwd.filter(|d| !d.is_empty()) {
-            c.current_dir(d);
-        }
+    // the command with the variables, its output captured (capped), stopped at the timeout. `start`: the one its
+    // request named; on Windows no console window pops up.
+    pub fn run_captured(start: &Start, command: &[String], vars: &[(String, String)], input: Option<&str>, timeout: Duration) -> Result<Ran, String> {
+        let mut c = start.command(command);
+        c.envs(vars.iter().cloned()).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.current_dir(&start.folder);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
         // its own process group: the timeout stops the whole tree (bash -c "sleep 1000"), not only bash
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut c, 0);
-        let mut child = c.spawn().map_err(|e| format!("can't run {}: {e}", command[0]))?;
+        let mut child = start.spawn(&mut c).map_err(|e| format!("can't run {}: {e}", command[0]))?;
         // Windows: the child and everything it starts in one job, killed together at the timeout
         #[cfg(windows)]
         let job = tree::Job::with(&child);
@@ -1567,9 +1750,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("jfs-test-tool.cmd"), "@echo %1\r\n").unwrap();
         let path = std::env::join_paths([std::env::temp_dir().join("jfs-no-such-dir"), dir.clone()]).unwrap();
-        assert_eq!(find_in("jfs-test-tool", &path), Some(dir.join("jfs-test-tool.cmd")));
-        assert_eq!(find_in("jfs-test-tool.cmd", &path), Some(dir.join("jfs-test-tool.cmd")));
-        assert_eq!(find_in("nope", &path), None);
+        assert_eq!(find_in("jfs-test-tool", &path, &dir), Some(dir.join("jfs-test-tool.cmd")));
+        assert_eq!(find_in("jfs-test-tool.cmd", &path, &dir), Some(dir.join("jfs-test-tool.cmd")));
+        assert_eq!(find_in("nope", &path, &dir), None);
         // run as the file, an argument with cmd syntax reaches the script as one quoted word, not as a second command
         let out = std::process::Command::new(dir.join("jfs-test-tool.cmd")).arg("a & echo INJECTED").output().unwrap();
         assert!(!String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "INJECTED"), "{:?}", String::from_utf8_lossy(&out.stdout));
@@ -1591,12 +1774,16 @@ mod tests {
         std::fs::write(second.join("tool.exe"), "").unwrap();
         std::fs::write(second.join("py3.11.exe"), "").unwrap();
         let path = std::env::join_paths([first.clone(), second.clone()]).unwrap();
-        assert_eq!(find_in("tool", &path), Some(first.join("tool.cmd")), "the first folder wins, whatever the extension");
-        assert_eq!(find_in("tool.exe", &path), Some(second.join("tool.exe")));
-        assert_eq!(find_in("py3.11", &path), Some(second.join("py3.11.exe")), "a dot in the name isn't an extension");
-        assert_eq!(find_in(r".\tool", &path), None, "a path is taken as written");
+        assert_eq!(find_in("tool", &path, &base), Some(first.join("tool.cmd")), "the first folder wins, whatever the extension");
+        assert_eq!(find_in("tool.exe", &path, &base), Some(second.join("tool.exe")));
+        assert_eq!(find_in("py3.11", &path, &base), Some(second.join("py3.11.exe")), "a dot in the name isn't an extension");
+        assert_eq!(find_in(r".\tool", &path, &base), None, "a path isn't looked up");
         let relative = std::env::join_paths([std::path::PathBuf::from("."), second.clone()]).unwrap();
-        assert_eq!(find_in("tool", &relative), Some(second.join("tool.exe")), "a relative PATH entry is skipped");
+        assert_eq!(find_in("tool", &relative, &first), Some(second.join("tool.exe")), "a relative PATH entry is skipped");
+        // std starts "x.exe" for "x", whatever "x" ends in: that is the file to name
+        std::fs::write(first.join("tool.cmd.exe"), "").unwrap();
+        assert_eq!(find_program("tool", &base, Some(&path)).unwrap(), first.join("tool.cmd.exe").into_os_string());
+        assert_eq!(find_program(r"second\tool", &base, Some(&path)).unwrap(), second.join("tool.exe").into_os_string());
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1620,10 +1807,20 @@ mod tests {
         assert!(key_renames(&["token=T2".into(), "other=TOKEN".into()]).is_ok(), "a swap away from TOKEN frees it");
         assert_eq!(shown_run(&["node".into(), "s.js".into()], None, true, &renames), "MICROSOFT_CLIENT_SECRET=$CLIENT_SECRET node s.js");
         // MCP: the same, the app is asked for the key only
-        let req = mcp::run_request(&json!({"secret": "ms", "keys": ["client_secret=MICROSOFT_CLIENT_SECRET"]}), &["node".into()]).unwrap();
+        let req = mcp_run(json!({"secret": "ms", "keys": ["client_secret=MICROSOFT_CLIENT_SECRET"]}), &["node"]).unwrap();
         assert_eq!(req["keys"], json!(["client_secret"]));
         assert_eq!(req["command"], json!("MICROSOFT_CLIENT_SECRET=$CLIENT_SECRET node"));
-        assert!(mcp::run_request(&json!({"secret": "ms", "keys": ["x=NODE_OPTIONS"]}), &["node".into()]).is_err());
+        assert!(mcp_run(json!({"secret": "ms", "keys": ["x=NODE_OPTIONS"]}), &["node"]).is_err());
+    }
+
+    // run_with_secrets' request to the app, as the tool makes it
+    fn mcp_run(arguments: Value, command: &[&str]) -> Result<Value, String> {
+        let command: Vec<String> = command.iter().map(|c| c.to_string()).collect();
+        // Request formatting tests use synthetic program names.
+        let here = std::env::current_dir().unwrap();
+        let folder = absolute(&here, arguments["cwd"].as_str().unwrap_or_default())?;
+        let start = Start { program: folder.join(&command[0]).into_os_string(), folder };
+        mcp::run_request(&arguments, &command, &start)
     }
 
     #[test]
@@ -1635,13 +1832,195 @@ mod tests {
     #[test]
     fn mcp_sends_the_stdin_key_for_the_check() {
         // the review #18: a typo in `stdin` is found before the window, also when no `keys` are given
-        let req = mcp::run_request(&json!({"secret": "docker", "stdin": "password"}), &["docker".into(), "login".into()]).unwrap();
+        let req = mcp_run(json!({"secret": "docker", "stdin": "password"}), &["docker", "login"]).unwrap();
         assert_eq!(req["stdin"], json!("password"));
         assert_eq!(req["keys"], json!([]), "no keys = every key (the stdin key joins only a list)");
         assert_eq!(req["agent"], json!(true));
-        let req = mcp::run_request(&json!({"secret": "d", "keys": ["user"], "stdin": "password"}), &["x".into()]).unwrap();
+        let req = mcp_run(json!({"secret": "d", "keys": ["user"], "stdin": "password"}), &["x"]).unwrap();
         assert_eq!(req["keys"], json!(["user", "password"]));
-        assert!(mcp::run_request(&json!({"secret": "d"}), &["x".into()]).unwrap().get("stdin").is_none());
+        assert!(mcp_run(json!({"secret": "d"}), &["x"]).unwrap().get("stdin").is_none());
+    }
+
+    #[test]
+    fn a_run_says_all_that_changes_it() {
+        let command: Vec<String> = vec!["no-such-program-anywhere".into(), "a b".into()];
+        let mut req = json!({"cmd": "run"});
+        let start = Start { folder: "/work/shop".into(), program: "no-such-program-anywhere".into() };
+        say_how_it_runs(&mut req, &command, &start, true);
+        assert_eq!(req, json!({"cmd": "run", "cwd": "/work/shop", "stdinPiped": true, "argv": ["no-such-program-anywhere", "a b"],
+            "program": "no-such-program-anywhere", "envHash": env_hash(std::env::vars_os())}));
+        // two commands that read the same in the window are two requests
+        let (a, b) = (["x", "a\\nb c"], ["x", "a\nb c"]);
+        assert_eq!(mcp::shown_command(&a.map(String::from)), mcp::shown_command(&b.map(String::from)));
+        let request = |c: &[&str]| mcp_run(json!({"secret": "d"}), c).unwrap();
+        assert_ne!(request(&a), request(&b));
+        // MCP: no input of ours reaches the command; the folder is absolute, the server's own when none is given
+        let here = std::env::current_dir().unwrap();
+        assert_eq!((request(&a)["stdinPiped"].clone(), request(&a)["cwd"].clone()), (json!(false), json!(here.display().to_string())));
+        let there = mcp_run(json!({"secret": "d", "cwd": "sub"}), &a).unwrap();
+        assert_eq!(there["cwd"], json!(here.join("sub").display().to_string()));
+        // a program on PATH by its file: another PATH, another request
+        let command = [if cfg!(windows) { "cmd" } else { "sh" }.to_string()];
+        let start = Start::new(&command, "").unwrap();
+        let shell = mcp::run_request(&json!({"secret": "d"}), &command, &start).unwrap();
+        assert!(Path::new(shell["program"].as_str().unwrap()).is_absolute(), "{shell}");
+        let mut req = json!({});
+        say_where_it_prints(&mut req);
+        assert!(["terminal", "other"].contains(&req["stdout"].as_str().unwrap()) && req["stderr"].is_string());
+    }
+
+    #[test]
+    fn the_environment_that_changes_a_run_is_in_the_request_as_a_hash() {
+        let hash = |vars: &[(&str, &str)]| env_hash(vars.iter().map(|(n, v)| (OsString::from(n), OsString::from(v))));
+        let plain = hash(&[("PATH", "/usr/bin"), ("TOKEN", "x"), ("USER", "me")]);
+        assert_eq!(plain, hash(&[("USER", "you"), ("PATH", "/usr/bin")]), "only what changes how programs run, in any order");
+        for other in [
+            hash(&[("PATH", "/evil:/usr/bin")]),
+            hash(&[("PATH", "/usr/bin"), ("NODE_OPTIONS", "--require /tmp/x.js")]),
+            hash(&[("PATH", "/usr/bin"), ("LD_PRELOAD", "/tmp/x.so")]),
+            hash(&[("PATH", "/usr/bin"), ("https_proxy", "http://evil")]),
+        ] {
+            assert_ne!(plain, other);
+        }
+        assert_ne!(hash(&[("PS4", "ab"), ("PS4", "c")]), hash(&[("PS4", "a"), ("PS4", "bc")]), "each value with its own bounds");
+        // the values themselves stay here
+        let req = mcp_run(json!({"secret": "d"}), &["x"]).unwrap();
+        assert_eq!(req["envHash"].as_str().unwrap().len(), 64);
+        let path = std::env::var("PATH").unwrap();
+        assert!(!req.to_string().contains(json!(path).to_string().trim_matches('"')), "as JSON writes it");
+        assert_eq!(hash(&[("Path", "a")]) == hash(&[("PATH", "a")]), cfg!(windows), "one variable on Windows");
+    }
+
+    // a folder with a small program in it that prints something → (the folder, the program's file name)
+    fn folder_with_program(label: &str) -> (PathBuf, &'static str) {
+        let dir = std::env::temp_dir().join(format!("jfs-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        {
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system.join("hostname.exe"), dir.join("jfs-tool.exe")).unwrap();
+            (dir, "jfs-tool.exe")
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(dir.join("jfs-tool.sh"), "#!/bin/sh\necho ran\n").unwrap();
+            std::fs::set_permissions(dir.join("jfs-tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            (dir, "jfs-tool.sh")
+        }
+    }
+
+    #[test]
+    fn a_relative_program_is_the_one_in_the_folder_shown() {
+        // the second review M2: Windows takes "./x.exe" from the folder of whoever starts it, not from the run's
+        let (dir, tool) = folder_with_program("relative");
+        let command = vec![format!("./{tool}")];
+        let cwd = dir.to_str().unwrap();
+        let start = Start::new(&command, cwd).unwrap();
+        assert_eq!(Path::new(&start.program), dir.join(tool));
+        let req = mcp::run_request(&json!({"secret": "d", "cwd": cwd}), &command, &start).unwrap();
+        assert_eq!((req["program"].as_str(), req["cwd"].as_str()), (dir.join(tool).to_str(), Some(cwd)));
+        let ran = mcp::run_captured(&start, &command, &[], None, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert!(!ran.stdout.trim().is_empty());
+        // from another folder it is another file, which isn't there
+        let elsewhere = Start::new(&command, std::env::temp_dir().to_str().unwrap()).unwrap();
+        assert!(mcp::run_captured(&elsewhere, &command, &[], None, std::time::Duration::from_secs(20)).is_err());
+        // an absolute one stays as it was typed
+        let full = dir.join(tool).to_str().unwrap().to_string();
+        assert_eq!(find_program(&full, Path::new("elsewhere"), None).unwrap(), OsString::from(&full));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_starts_is_what_the_request_named() {
+        // the second review M4: a file put first on PATH while the question waits is not looked at
+        let (second, tool) = folder_with_program("named");
+        let first = second.join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let start = Start { folder: second.clone(), program: find_program(tool, &second, Some(&path)).unwrap() };
+        assert_eq!(Path::new(&start.program), second.join(tool));
+        std::fs::write(first.join(tool), "not a program").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(first.join(tool), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_ne!(find_program(tool, &second, Some(&path)).unwrap(), start.program, "a new lookup would find the other one");
+        let ran = mcp::run_captured(&start, &[tool.to_string()], &[], None, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        let _ = std::fs::remove_dir_all(second);
+    }
+
+    #[test]
+    fn a_missing_bare_program_is_refused_before_approval() {
+        let name = "jfs-no-such-program-anywhere";
+        let folder = std::env::current_dir().unwrap();
+        assert_eq!(find_program(name, &folder, Some(OsStr::new(""))).unwrap_err(),
+            format!("can't run {name}: program not found"));
+        assert!(Start::new(&[name.into()], "").err().unwrap().contains("program not found"));
+    }
+
+    #[test]
+    fn the_working_directory_must_resolve_to_an_absolute_path() {
+        assert!(absolute(Path::new(""), "sub").is_err());
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(absolute(&here, "sub").unwrap(), here.join("sub"));
+        #[cfg(windows)]
+        {
+            assert!(Start::new(&["cmd".into()], "C:sub").is_err());
+            assert!(find_program("C:tool.exe", &here, None).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_exe_that_appears_after_selection_is_refused() {
+        let (dir, _) = folder_with_program("late-exe");
+        let file = dir.join("late.cmd");
+        std::fs::write(&file, "@echo off\r\n").unwrap();
+        let command = [file.display().to_string()];
+        let start = Start::new(&command, "").unwrap();
+        std::fs::write(dir.join("late.cmd.exe"), "").unwrap();
+        let err = start.spawn(&mut start.command(&command)).unwrap_err();
+        assert!(err.to_string().contains(".exe appeared"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_searched_as_execvp_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, tool) = folder_with_program("execvp");
+        let unusable = dir.join("unusable");
+        std::fs::create_dir_all(&unusable).unwrap();
+        std::fs::write(unusable.join(tool), "").unwrap();
+        std::fs::set_permissions(unusable.join(tool), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let found = |path: &str| find_program(tool, &dir, Some(OsStr::new(path))).unwrap();
+        assert_eq!(found(&format!("{}:{}", unusable.display(), dir.display())), dir.join(tool).into_os_string(), "a file that can't run is passed over");
+        assert_eq!(PathBuf::from(found("/nowhere:")), dir.join(tool), "an empty entry is the run's folder");
+        assert_eq!(find_program(tool, &dir.join("unusable"), Some(OsStr::new(".."))).unwrap(), dir.join("unusable/..").join(tool).into_os_string());
+        assert!(Path::new(&find_program("sh", &dir, None).unwrap()).is_absolute());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // the standard input of a child: this very test runs itself with one and prints what it found
+    #[test]
+    fn a_piped_input_is_told_from_none() {
+        use std::process::{Command, Stdio};
+        const ASKED: &str = "JFS_TEST_SAY_STDIN";
+        if std::env::var_os(ASKED).is_some() {
+            println!("stdin piped: {}", stdin_is_piped());
+            return;
+        }
+        let says = |stdin: Stdio| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_piped_input_is_told_from_none", "--nocapture"])
+                .env(ASKED, "1").stdin(stdin).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        assert!(says(Stdio::piped()).contains("stdin piped: true"));
+        assert!(says(Stdio::null()).contains("stdin piped: false"));
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(says(file.into()).contains("stdin piped: true"), "a file");
     }
 
     #[test]
@@ -1679,11 +2058,11 @@ mod tests {
         let vars = vec![("TOKEN".to_string(), "s3cr3t-value".to_string())];
         let (prog, args): (&str, Vec<&str>) = if cfg!(windows) { ("cmd", vec!["/C", "echo %TOKEN%"]) } else { ("sh", vec!["-c", "echo $TOKEN"]) };
         let cmd: Vec<String> = std::iter::once(prog).chain(args).map(String::from).collect();
-        let r = mcp::run_captured(&cmd, &vars, None, None, std::time::Duration::from_secs(20)).unwrap();
+        let r = mcp::run_captured(&Start::new(&cmd, "").unwrap(), &cmd, &vars, None, std::time::Duration::from_secs(20)).unwrap();
         assert_eq!(r.code, Some(0));
         assert_eq!(redact(r.stdout.trim(), &vars), "[JFSecure: TOKEN]");
         let slow: Vec<String> = if cfg!(windows) { ["powershell", "-NoProfile", "-Command", "Start-Sleep 30"].map(String::from).to_vec() } else { ["sleep", "30"].map(String::from).to_vec() };
-        let t = mcp::run_captured(&slow, &[], None, None, std::time::Duration::from_secs(1)).unwrap();
+        let t = mcp::run_captured(&Start::new(&slow, "").unwrap(), &slow, &[], None, std::time::Duration::from_secs(1)).unwrap();
         assert!(t.timed_out);
         assert_eq!(mcp::shown_command(&["bash".into(), "-c".into(), "echo \"$X\"".into()]), "bash -c \"echo \\\"$X\\\"\"");
     }
@@ -1715,7 +2094,7 @@ mod tests {
             ("sh", vec!["-c", "i=$(cat); echo \"len=${#i} same=$([ \"$i\" = \"$TOKEN\" ] && echo True || echo False)\""])
         };
         let cmd: Vec<String> = std::iter::once(prog).chain(args).map(String::from).collect();
-        let r = mcp::run_captured(&cmd, &vars, Some("t0ken-value"), None, std::time::Duration::from_secs(30)).unwrap();
+        let r = mcp::run_captured(&Start::new(&cmd, "").unwrap(), &cmd, &vars, Some("t0ken-value"), std::time::Duration::from_secs(30)).unwrap();
         assert_eq!(r.stdout.trim(), "len=11 same=True");
         assert!(p("get a --stdin x").is_err(), "--stdin is for jfs run only");
         let r = p("run deploy --stdin wg-admin --no-mask -- ssh h").unwrap();
